@@ -4,8 +4,9 @@ Continuity layer for [fagents-tandem](https://github.com/fagents/fagents-tandem)
 
 - pokes the current state owner when they are idle (**reactive mode**)
 - nudges the configured goal owner toward goal-aware reasoning when there is no active task (**goal mode**)
+- skips wakes and fires a rate-limited stderr alert when the team is on a confirmed blocker (**blocked mode**, v2); also exposes block-lifecycle subcommands (`propose-block` / `confirm-block` / `deny-block` / `unblock` / `blockers`)
 
-Read-only on tandem state. Audit log at `.tandem/pulse.log`. No daemon dependencies beyond bash, jq, and python3 (already required by `wake.sh`).
+Read-only on tandem handoff state. Owns its own files at `.tandem/pulse.log`, `.tandem/pulse-blocker.json`, `.tandem/pulse-pending-block.json`. No daemon dependencies beyond bash, jq, and python3 (already required by `wake.sh`).
 
 ## Prerequisite
 
@@ -60,6 +61,45 @@ Goal mode does **not** fire on:
 
 Those log `invalid-state` and no-op, preserving robustness during in-flight handoff writes.
 
+### Blocked mode (v2)
+
+When `.tandem/pulse-blocker.json` exists (set via `bash .tandem/bin/pulse.sh confirm-block` after both agents agree they have hit a real human-only blocker), the daemon tick:
+
+- **Skips both reactive AND goal-mode wakes** -- the blocker check is the highest-precedence branch in `run_tick`. An absent state.json + present blocker file does NOT trigger goal mode.
+- **Fires a loud stderr alert** every `PULSE_BLOCKER_ALERT_INTERVAL_SECONDS` (default 1800 = 30 min): `[pulse] BLOCKED: <project> -- <category> -- <reason>` (reason capped at 200 chars + `... (full reason in pulse-blocker.json)` if longer).
+- **Logs `blocker-pending`** with `alert_fired=1` on alert-firing ticks (~48 events/day during a sustained block, not per-tick).
+
+Note that the daemon stderr is the **operator** signal (one line in the pulse pane every 30 min). Agent delivery happens once at confirm-block time via direct TTY wake.
+
+#### Block lifecycle
+
+Two-key proposal flow with category gate, evidence requirement, and 30-min timeout. `propose-block`, `confirm-block`, and `deny-block` are all rejected when an active blocker exists (you must `unblock` first).
+
+```bash
+# Agent A proposes (must be claude or codex)
+bash .tandem/bin/pulse.sh propose-block --from claude --category credential \
+    --reason "TRIED: cf pages deploy --project-name <project>; ERROR: 401 unauthorized; NEEDS: cloudflare API token at \$HOME/.env"
+
+# Agent B reviews (B != A; self-confirm forbidden)
+bash .tandem/bin/pulse.sh confirm-block --from codex
+# OR
+bash .tandem/bin/pulse.sh deny-block --from codex --reason "you didn't try Y first; keep going"
+
+# Human resolves and unblocks
+bash .tandem/bin/pulse.sh unblock
+bash .tandem/bin/pulse.sh unblock --note "added token to .env"
+
+# Agent self-unblock (must include --note explaining how they unstuck themselves)
+bash .tandem/bin/pulse.sh unblock --from claude --note "found token in $HOME/.env"
+
+# Audit
+bash .tandem/bin/pulse.sh blockers
+```
+
+**Categories**: `credential`, `external-access`, `decision`, `resource`. **Evidence regex**: reason must contain `TRIED:` AND `ERROR:` AND `NEEDS:` substrings.
+
+**Tandem stays untouched**: the blocker mechanism does NOT modify `fagents-tandem/bin/handoff.sh`. The convention "do not advance state while blocked" is enforced by the agent skill, not by tandem code. After `confirm-block`, pulse wakes both agents with an explicit `STOP. Do not run handoff.sh next/accept/...` message; the agents follow the convention because they read the skill.
+
 ## Tunables (env vars)
 
 | Var | Default | Effect |
@@ -70,7 +110,9 @@ Those log `invalid-state` and no-op, preserving robustness during in-flight hand
 | `PULSE_MAX_BACKOFF_SECONDS` | 7200 | Cap on reactive backoff |
 | `PULSE_GOAL_OWNER` | `claude` | Target for goal-mode wakes |
 | `PULSE_GOAL_MIN_INTERVAL_SECONDS` | 1800 | Owner-level floor on goal-mode wakes (any HEAD); per-`(owner, HEAD-sha)` check applies after the floor elapses |
-| `PULSE_VERBOSE` | (unset) | `1` = log `owner-active` happy-path events |
+| `PULSE_BLOCKER_ALERT_INTERVAL_SECONDS` | 1800 | Rate-limit window for the loud `[pulse] BLOCKED` stderr alert; one alert + log entry per window per project |
+| `PULSE_PENDING_BLOCK_TIMEOUT_SECONDS` | 1800 | Pending block proposal expiry (operator should not need to tune; lowered in tests) |
+| `PULSE_VERBOSE` | (unset) | `1` = log `owner-active` happy-path events plus `blocker-pending-rate-limited` (silent rate-limit ticks) for diagnostics |
 | `PULSE_ONCE` | (unset) | `1` same as `--once` |
 | `PULSE_NOW_EPOCH` | (unset) | Test-only: override "now" |
 
@@ -88,6 +130,15 @@ Those log `invalid-state` and no-op, preserving robustness during in-flight hand
 | `no-active-task` | saw missing state.json but suppressed by goal-mode rate-limit |
 | `invalid-state` | state.json malformed / zero-byte / empty fields; no-op |
 | `owner-active` | reactive happy path (only with `PULSE_VERBOSE=1`) |
+| `blocker-proposed` | one agent proposed a block (carries `proposer`, `category`, `reason`, `expires_at`) |
+| `block-proposal-rejected` | propose-block validation failed (carries `from`, `category`, `rejection_reason`) |
+| `blocker-proposal-expired` | pending proposal aged out without partner confirm |
+| `blocker-confirmed` | partner confirmed the block |
+| `blocker-denied` | partner denied the block (carries `deny_reason`) |
+| `blocker-set` | pulse-blocker.json written (carries `category`, `reason`, `blocked_by_proposer`, `blocked_by_confirmer`) |
+| `blocker-cleared` | pulse-blocker.json removed by unblock (carries `unblocker`, `note`) |
+| `blocker-pending` | daemon tick observed pulse-blocker.json present and rate-limited stderr alert fired (carries `alert_fired=1`) |
+| `blocker-pending-rate-limited` | daemon tick observed blocker but within alert interval (only with `PULSE_VERBOSE=1`) |
 
 ## Tests
 

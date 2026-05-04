@@ -9,7 +9,9 @@
 # Usage:
 #   bash install.sh                  # install into PWD
 #   bash install.sh /path/to/project # install into an explicit project
-#   bash install.sh --update [path]  # refresh installed pulse.sh
+#   bash install.sh --update [path]  # refresh installed pulse.sh + skill
+#                                    # (use this on existing v1 deployments
+#                                    # to pick up blocker-aware behavior)
 
 set -euo pipefail
 
